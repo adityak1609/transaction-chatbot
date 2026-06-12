@@ -12,6 +12,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy the rest of the application code
 COPY . .
 
+# Environment variable for Gemini API key (pass via docker run -e)
+ENV GEMINI_API_KEY=""
+
 # Expose the default Streamlit port
 EXPOSE 8501
 

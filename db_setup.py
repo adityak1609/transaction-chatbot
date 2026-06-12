@@ -10,20 +10,44 @@ from datetime import datetime, timedelta
 DB_PATH = "chatbot.db"
 
 MERCHANTS = [
-    "Amazon", "Flipkart", "Swiggy", "Zomato", "Uber", "Ola",
-    "Netflix", "Spotify", "BigBasket", "DMart", "Reliance Fresh",
-    "IRCTC", "MakeMyTrip", "PhonePe", "Google Pay", "Paytm",
-    "Starbucks", "McDonald's", "Shell Fuel", "HDFC Insurance",
+    "Amazon", "Flipkart", "Myntra", "Ajio",
+    "Swiggy", "Zomato", "Starbucks", "McDonald's", "Domino's", "KFC",
+    "Uber", "Ola", "IRCTC", "MakeMyTrip", "Rapido",
+    "Netflix", "Spotify", "Hotstar", "YouTube Premium",
+    "BigBasket", "DMart", "Reliance Fresh", "Blinkit", "Zepto",
+    "PhonePe", "Google Pay", "Paytm",
+    "Shell Fuel", "HP Petrol", "Indian Oil",
+    "HDFC Insurance", "LIC Premium",
+    "Croma", "Vijay Sales",
 ]
 
 CATEGORIES = {
-    "Amazon": "Shopping", "Flipkart": "Shopping",
-    "Swiggy": "Food", "Zomato": "Food", "Starbucks": "Food", "McDonald's": "Food",
-    "Uber": "Travel", "Ola": "Travel", "IRCTC": "Travel", "MakeMyTrip": "Travel",
+    "Amazon": "Shopping", "Flipkart": "Shopping", "Myntra": "Shopping", "Ajio": "Shopping",
+    "Croma": "Electronics", "Vijay Sales": "Electronics",
+    "Swiggy": "Food", "Zomato": "Food", "Starbucks": "Food",
+    "McDonald's": "Food", "Domino's": "Food", "KFC": "Food",
+    "Uber": "Travel", "Ola": "Travel", "IRCTC": "Travel",
+    "MakeMyTrip": "Travel", "Rapido": "Travel",
     "Netflix": "Entertainment", "Spotify": "Entertainment",
+    "Hotstar": "Entertainment", "YouTube Premium": "Entertainment",
     "BigBasket": "Groceries", "DMart": "Groceries", "Reliance Fresh": "Groceries",
+    "Blinkit": "Groceries", "Zepto": "Groceries",
     "PhonePe": "Transfer", "Google Pay": "Transfer", "Paytm": "Transfer",
-    "Shell Fuel": "Fuel", "HDFC Insurance": "Insurance",
+    "Shell Fuel": "Fuel", "HP Petrol": "Fuel", "Indian Oil": "Fuel",
+    "HDFC Insurance": "Insurance", "LIC Premium": "Insurance",
+}
+
+# Typical amount ranges per category for more realistic data
+AMOUNT_RANGES = {
+    "Shopping": (500, 12000),
+    "Electronics": (2000, 50000),
+    "Food": (100, 2500),
+    "Travel": (150, 8000),
+    "Entertainment": (149, 1499),
+    "Groceries": (200, 5000),
+    "Transfer": (500, 25000),
+    "Fuel": (500, 5000),
+    "Insurance": (2000, 15000),
 }
 
 TXN_TYPES = ["debit", "credit"]
@@ -54,8 +78,8 @@ def random_date(start_days_ago=180):
 def create_tables(conn: sqlite3.Connection):
     """Create the transactions and sms_messages tables."""
     conn.executescript("""
-        DROP TABLE IF EXISTS transactions;
         DROP TABLE IF EXISTS sms_messages;
+        DROP TABLE IF EXISTS transactions;
 
         CREATE TABLE transactions (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,7 +108,7 @@ def generate_reference():
     return "".join(random.choices("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", k=12))
 
 
-def seed_data(conn: sqlite3.Connection, n_transactions=200):
+def seed_data(conn: sqlite3.Connection, n_transactions=250):
     """Insert dummy transactions and matching SMS messages."""
     cursor = conn.cursor()
     balance = round(random.uniform(50000, 200000), 2)
@@ -92,12 +116,21 @@ def seed_data(conn: sqlite3.Connection, n_transactions=200):
     for _ in range(n_transactions):
         merchant = random.choice(MERCHANTS)
         category = CATEGORIES[merchant]
+
+        # Use category-specific amount ranges for realism
+        lo, hi = AMOUNT_RANGES.get(category, (100, 10000))
+        amount = round(random.uniform(lo, hi), 2)
+
         txn_type = random.choices(TXN_TYPES, weights=[0.75, 0.25])[0]
-        amount = round(random.uniform(50, 15000), 2)
         mode = random.choice(PAYMENT_MODES)
         status = random.choices(STATUSES, weights=[0.85, 0.10, 0.05])[0]
         ref = generate_reference()
         dt = random_date()
+
+        # Weekend food spending boost
+        if category == "Food" and dt.weekday() >= 5:
+            amount = round(amount * random.uniform(1.2, 1.8), 2)
+
         date_str = dt.strftime("%Y-%m-%d %H:%M:%S")
 
         if txn_type == "debit" and status == "success":

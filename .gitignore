@@ -1,3 +1,6 @@
+# Environment (API keys)
+.env
+
 # Python
 __pycache__/
 *.py[cod]

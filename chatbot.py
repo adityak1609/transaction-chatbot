@@ -2,726 +2,323 @@
 Chatbot engine — translates natural-language questions into SQL queries
 against the transactions / sms_messages tables and returns friendly answers.
 
-Uses keyword matching + simple NLP (no LLM dependency).
+Supports Google Gemini and Groq LLM APIs with automatic fallback.
 """
 
 import sqlite3
+import json
+import os
 import re
-from datetime import datetime, timedelta
+from dotenv import load_dotenv
 
+load_dotenv()
 DB_PATH = "chatbot.db"
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+# ── Provider setup ────────────────────────────────────────────────────────────
+
+gemini_key = os.environ.get("GEMINI_API_KEY")
+groq_key = os.environ.get("GROQ_API_KEY")
+
+# Configure Gemini if available
+genai = None
+if gemini_key:
+    import google.generativeai as _genai
+    _genai.configure(api_key=gemini_key)
+    genai = _genai
+
+# Configure Groq if available
+groq_client = None
+if groq_key:
+    from groq import Groq
+    groq_client = Groq(api_key=groq_key)
+
+if not gemini_key and not groq_key:
+    print("WARNING: Neither GEMINI_API_KEY nor GROQ_API_KEY found. Set at least one in .env")
+
+# ── Model fallback chain ─────────────────────────────────────────────────────
+# Each entry is (provider, model_name). Tried in order; skips if provider unavailable.
+
+MODELS = []
+if gemini_key:
+    MODELS += [("gemini", "gemini-2.0-flash"), ("gemini", "gemini-1.5-flash")]
+if groq_key:
+    MODELS += [("groq", "llama-3.3-70b-versatile"), ("groq", "llama-3.1-8b-instant")]
+
+# If nothing is configured, add a placeholder so error messages work
+if not MODELS:
+    MODELS = [("none", "none")]
+
+
+SCHEMA = """
+CREATE TABLE transactions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    date            TEXT    NOT NULL,   -- ISO-8601
+    amount          REAL    NOT NULL,
+    merchant        TEXT    NOT NULL,
+    category        TEXT    NOT NULL,
+    txn_type        TEXT    NOT NULL,   -- 'debit' or 'credit'
+    payment_mode    TEXT    NOT NULL,
+    status          TEXT    NOT NULL,   -- 'success', 'failed', or 'pending'
+    reference_id    TEXT    NOT NULL
+);
+
+CREATE TABLE sms_messages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    received_at     TEXT    NOT NULL,
+    sender          TEXT    NOT NULL,
+    body            TEXT    NOT NULL,
+    transaction_id  INTEGER,
+    FOREIGN KEY (transaction_id) REFERENCES transactions(id)
+);
+"""
+
+# ── SQL Safety ────────────────────────────────────────────────────────────────
+
+DANGEROUS_KEYWORDS = re.compile(
+    r'\b(DROP|DELETE|INSERT|UPDATE|ALTER|CREATE|TRUNCATE|REPLACE|ATTACH|DETACH)\b',
+    re.IGNORECASE,
+)
+
+
+def _is_safe_sql(query: str) -> bool:
+    """Return True only if the query is a read-only SELECT statement."""
+    stripped = query.strip().rstrip(';').strip()
+    if not stripped.upper().startswith('SELECT'):
+        return False
+    if DANGEROUS_KEYWORDS.search(stripped):
+        return False
+    return True
+
+
+# ── Database helpers ──────────────────────────────────────────────────────────
 
 def get_connection():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
+def execute_query(query: str):
+    if not _is_safe_sql(query):
+        return [{"error": "Blocked: only read-only SELECT queries are allowed."}]
 
-def _rows_to_dicts(rows):
-    return [dict(r) for r in rows]
+    conn = get_connection()
+    try:
+        rows = conn.execute(query).fetchall()
+        return [dict(r) for r in rows]
+    except Exception as e:
+        return [{"error": str(e)}]
+    finally:
+        conn.close()
+
+def get_db_stats() -> dict:
+    """Return quick aggregate stats for the sidebar dashboard."""
+    conn = get_connection()
+    try:
+        total_txn = conn.execute("SELECT COUNT(*) as n FROM transactions").fetchone()["n"]
+        total_spend = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) as s FROM transactions WHERE txn_type='debit' AND status='success'"
+        ).fetchone()["s"]
+        total_income = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) as s FROM transactions WHERE txn_type='credit' AND status='success'"
+        ).fetchone()["s"]
+        success_rate = conn.execute(
+            "SELECT ROUND(100.0 * SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) / COUNT(*), 1) as r FROM transactions"
+        ).fetchone()["r"]
+        return {
+            "total_transactions": total_txn,
+            "total_spend": total_spend,
+            "total_income": total_income,
+            "success_rate": success_rate,
+        }
+    except Exception:
+        return {"total_transactions": 0, "total_spend": 0, "total_income": 0, "success_rate": 0}
+    finally:
+        conn.close()
 
 
-def _fmt_money(val):
-    if val is None:
-        return "₹0.00"
-    return f"₹{val:,.2f}"
+# ── JSON helpers ──────────────────────────────────────────────────────────────
+
+def _clean_json(text):
+    text = text.strip()
+    if text.startswith("```json"):
+        text = text[7:]
+    if text.startswith("```"):
+        text = text[3:]
+    if text.endswith("```"):
+        text = text[:-3]
+    return text.strip()
 
 
-def _parse_date_range(text: str):
-    """Extract a date range from natural language."""
-    today = datetime.now()
-    text_lower = text.lower()
+def _validate_llm_response(data: dict) -> bool:
+    """Validate the shape of the parsed JSON from the LLM."""
+    if not isinstance(data, dict):
+        return False
+    if "sql_query" not in data:
+        return False
+    if data.get("response_type") not in ("table", "summary", "chart"):
+        return False
+    return True
 
-    MONTHS = {
-        "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
-        "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6,
-        "july": 7, "jul": 7, "august": 8, "aug": 8, "september": 9, "sep": 9,
-        "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
-    }
-    MONTH_PAT = "|".join(MONTHS.keys())
 
-    # ── Relative keywords ────────────────────────────────────────────────
+# ── Unified LLM call ─────────────────────────────────────────────────────────
 
-    if "today" in text_lower:
-        start = today.replace(hour=0, minute=0, second=0)
-        return start.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d %H:%M:%S")
+def _call_llm(prompt: str, provider: str, model_name: str) -> str:
+    """Call the LLM and return raw text. Raises on failure."""
+    if provider == "gemini":
+        model = genai.GenerativeModel(model_name)
+        response = model.generate_content(prompt, request_options={"timeout": 30})
+        return response.text
+    elif provider == "groq":
+        response = groq_client.chat.completions.create(
+            model=model_name,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1,
+            max_tokens=1024,
+        )
+        return response.choices[0].message.content
+    else:
+        raise RuntimeError("No API key configured. Set GEMINI_API_KEY or GROQ_API_KEY in .env")
 
-    if "yesterday" in text_lower:
-        y = today - timedelta(days=1)
-        return y.strftime("%Y-%m-%d"), y.strftime("%Y-%m-%d 23:59:59")
 
-    if "this week" in text_lower:
-        start = today - timedelta(days=today.weekday())
-        return start.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d %H:%M:%S")
+def _is_quota_error(error: Exception) -> bool:
+    """Check if an exception is a rate-limit / quota error."""
+    error_str = str(error).lower()
+    return any(kw in error_str for kw in ("quota", "429", "resource", "rate_limit", "rate limit"))
 
-    if "this month" in text_lower:
-        start = today.replace(day=1)
-        return start.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d %H:%M:%S")
 
-    if "last month" in text_lower:
-        first_this = today.replace(day=1)
-        last_end = first_this - timedelta(days=1)
-        last_start = last_end.replace(day=1)
-        return last_start.strftime("%Y-%m-%d"), last_end.strftime("%Y-%m-%d 23:59:59")
+# ── Conversation helpers ─────────────────────────────────────────────────────
 
-    # "last N days"
-    m = re.search(r"last\s+(\d+)\s+days?", text_lower)
-    if m:
-        days = int(m.group(1))
-        start = today - timedelta(days=days)
-        return start.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d %H:%M:%S")
+def format_history(history: list):
+    if not history:
+        return "None"
+    
+    formatted = []
+    for msg in history:
+        role = "User" if msg.get("role") == "user" else "Assistant"
+        # Truncate content slightly if it's too long (like dataframes)
+        content = str(msg.get("content", ""))
+        if len(content) > 500:
+            content = content[:500] + "... [truncated]"
+        formatted.append(f"{role}: {content}")
+    return "\n".join(formatted)
 
-    # "N days ago"
-    m = re.search(r"(\d+)\s+days?\s+ago", text_lower)
-    if m:
-        days = int(m.group(1))
-        d = today - timedelta(days=days)
-        return d.strftime("%Y-%m-%d"), d.strftime("%Y-%m-%d 23:59:59")
 
-    # ── Explicit date formats ────────────────────────────────────────────
+# ── LLM calls ────────────────────────────────────────────────────────────────
 
-    def _resolve_year(month_num, day=1):
-        year = today.year
+def get_sql_query(user_text: str, history: list = None):
+    if not gemini_key and not groq_key:
+        return "SELECT 'No API key configured — set GEMINI_API_KEY or GROQ_API_KEY in .env' as error", "summary"
+
+    hist_str = format_history(history)
+
+    prompt = f'''
+You are a Text-to-SQL AI for a personal finance chatbot.
+Below is the SQLite database schema:
+
+{SCHEMA}
+
+Recent Conversation History:
+{hist_str}
+
+The user asks: "{user_text}"
+
+You must respond with ONLY a valid JSON object matching this structure:
+{{
+  "sql_query": "The SQL query to fetch the requested data",
+  "response_type": "table" | "summary" | "chart"
+}}
+
+Rules:
+- Context Awareness: If the user's question references a previous message (e.g. "what about last month?", "what was the total?", "did any of those fail?"), use the Recent Conversation History to infer what merchant, category, or condition they are talking about.
+- If the user asks for a summary (e.g. "Total spent", "Summary of last 30 days", or a single metric answer), set response_type to "summary". The SQL should aggregate the data (e.g. SUM, COUNT, GROUP BY).
+- If the user asks to see transactions or messages (e.g. "Show failed transactions", "SMS from HDFC"), set response_type to "table". The SQL should SELECT rows and optionally include LIMIT.
+- If the user asks for a breakdown or comparison that is best visualized (e.g. "Category breakdown", "Top merchants", "monthly spending trend", "spending by payment mode"), set response_type to "chart". The SQL should GROUP BY the relevant dimension and include aggregated values. The first column should be the label/category and the second column should be the numeric value.
+- The SQL query must be valid SQLite syntax.
+- Ensure case-insensitivity where appropriate (e.g. LOWER(merchant) LIKE LOWER('%HDFC%')).
+- Ensure the JSON is valid and parsable. Do not add markdown around it.
+'''
+    last_error = "No models configured"
+    for provider, model_name in MODELS:
         try:
-            dt = datetime(year, month_num, day)
-        except ValueError:
-            year -= 1
-            dt = datetime(year, month_num, day)
-            return year
-        if dt > today:
-            year -= 1
-        return year
+            raw = _call_llm(prompt, provider, model_name)
+            parsed = json.loads(_clean_json(raw))
 
-    # ISO: "2026-03-15" or "2026/03/15"
-    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", text_lower)
-    if m:
-        date_str = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-        return date_str, f"{date_str} 23:59:59"
+            if not _validate_llm_response(parsed):
+                return "SELECT 'Invalid response structure from LLM' as error", "summary"
 
-    # DD/MM/YYYY or DD-MM-YYYY
-    m = re.search(r"(\d{1,2})[-/](\d{1,2})[-/](\d{4})", text_lower)
-    if m:
-        day, mon, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        date_str = f"{year}-{mon:02d}-{day:02d}"
-        return date_str, f"{date_str} 23:59:59"
+            return parsed.get("sql_query"), parsed.get("response_type", "table")
 
-    # "15 March 2026", "15th March 2026", "15 March", "15th Mar"
-    m = re.search(rf"(\d{{1,2}})(?:st|nd|rd|th)?\s+({MONTH_PAT})(?:\s+(\d{{4}}))?", text_lower)
-    if m:
-        day = int(m.group(1))
-        month_num = MONTHS[m.group(2)]
-        year = int(m.group(3)) if m.group(3) else _resolve_year(month_num, day)
-        date_str = f"{year}-{month_num:02d}-{day:02d}"
-        return date_str, f"{date_str} 23:59:59"
+        except json.JSONDecodeError as e:
+            print(f"Error decoding JSON from {provider}/{model_name}:", e)
+            print("Raw response:", raw if raw else "None")
+            return "SELECT 'Error parsing JSON from LLM' as error", "summary"
+        except Exception as e:
+            error_str = str(e).lower()
+            if "timeout" in error_str:
+                return "SELECT 'Request timed out — please try again' as error", "summary"
+            print(f"LLM Error ({provider}/{model_name}): {e} — trying next model...")
+            last_error = str(e)
+            continue
 
-    # "March 15, 2026", "March 15th", "Mar 15"
-    m = re.search(rf"({MONTH_PAT})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:[,]?\s+(\d{{4}}))?", text_lower)
-    if m:
-        month_num = MONTHS[m.group(1)]
-        day = int(m.group(2))
-        year = int(m.group(3)) if m.group(3) else _resolve_year(month_num, day)
-        date_str = f"{year}-{month_num:02d}-{day:02d}"
-        return date_str, f"{date_str} 23:59:59"
+    # All models exhausted
+    return f"SELECT 'All models failed. Last error: {last_error}' as error", "summary"
 
-    # ── Month-only (e.g., "in january", "in feb") ────────────────────────
+def get_summary_response(user_text: str, data: list, history: list = None) -> str:
+    hist_str = format_history(history)
+    prompt = f'''
+You are a helpful personal finance chatbot. 
 
-    for name, num in MONTHS.items():
-        if name in text_lower:
-            year = _resolve_year(num)
-            from calendar import monthrange
-            _, last_day = monthrange(year, num)
-            return f"{year}-{num:02d}-01", f"{year}-{num:02d}-{last_day:02d} 23:59:59"
+Recent Conversation History:
+{hist_str}
 
-    return None, None
+The user asked: "{user_text}"
+I ran a SQL query to get the answer, and here is the result data in JSON format:
+{json.dumps(data)}
 
+Please write a brief, friendly, and concise response in markdown format to answer the user's question.
+Use the conversation history if needed to understand what the user is referring to.
+If the data indicates an error, politely inform the user.
+Do not mention the SQL query or the JSON format in your response. Just provide the final answer (e.g., "💰 You spent ₹5,000 on food...").
+'''
+    last_error = "No models configured"
+    for provider, model_name in MODELS:
+        try:
+            raw = _call_llm(prompt, provider, model_name)
+            return raw.strip()
+        except Exception as e:
+            error_str = str(e).lower()
+            if "timeout" in error_str:
+                return "⏱️ The request timed out — please try again."
+            print(f"LLM Error during summary ({provider}/{model_name}): {e} — trying next...")
+            last_error = str(e)
+            continue
 
-def _find_category(text: str):
-    categories = ["shopping", "food", "travel", "entertainment", "groceries",
-                   "transfer", "fuel", "insurance"]
-    for cat in categories:
-        if cat in text.lower():
-            return cat.capitalize()
-    return None
+    return f"⚠️ All models failed — please try again in a moment."
 
 
-def _find_merchant(text: str):
-    merchants = [
-        "amazon", "flipkart", "swiggy", "zomato", "uber", "ola",
-        "netflix", "spotify", "bigbasket", "dmart", "reliance",
-        "irctc", "makemytrip", "phonepe", "google pay", "paytm",
-        "starbucks", "mcdonald", "shell fuel", "hdfc insurance",
-    ]
-    for m in merchants:
-        if m in text.lower():
-            return m.title()
-    return None
+# ── Main entry point ─────────────────────────────────────────────────────────
 
-
-def _find_status(text: str):
-    for s in ["failed", "pending", "success", "successful"]:
-        if s in text.lower():
-            return "success" if s == "successful" else s
-    return None
-
-
-def _find_txn_type(text: str):
-    text_l = text.lower()
-    if any(w in text_l for w in ["spent", "spend", "debit", "expense", "paid", "payment"]):
-        return "debit"
-    if any(w in text_l for w in ["received", "credit", "income", "earned"]):
-        return "credit"
-    return None
-
-
-def _find_payment_mode(text: str):
-    """Detect payment mode from natural language."""
-    text_l = text.lower()
-    mode_map = {
-        "upi": "UPI",
-        "credit card": "credit_card",
-        "credit_card": "credit_card",
-        "debit card": "debit_card",
-        "debit_card": "debit_card",
-        "net banking": "net_banking",
-        "net_banking": "net_banking",
-        "netbanking": "net_banking",
-        "wallet": "wallet",
-    }
-    for keyword, mode_val in mode_map.items():
-        if keyword in text_l:
-            return mode_val
-    return None
-
-
-def _find_sms_sender(text: str):
-    """Detect SMS sender/bank name from natural language."""
-    text_l = text.lower()
-    sender_map = {
-        "hdfc": "HDFCBK",
-        "hdfcbk": "HDFCBK",
-        "icici": "ICICIB",
-        "icicib": "ICICIB",
-        "sbi": "SBIBNK",
-        "sbibnk": "SBIBNK",
-        "axis": "AXISBK",
-        "axisbk": "AXISBK",
-        "kotak": "KOTAKB",
-        "kotakb": "KOTAKB",
-    }
-    for keyword, sender_val in sender_map.items():
-        if keyword in text_l:
-            return sender_val
-    return None
-
-
-def _find_id_range(text: str):
-    """Extract transaction ID range from natural language.
+def process_query(text: str, history: list = None):
+    """
+    Main entry point for Streamlit. 
+    Returns (intent, result).
+    intent is one of: "list_transactions", "summary", "chart", "error"
+    """
+    sql_query, response_type = get_sql_query(text, history)
     
-    Supports patterns like:
-      - "IDs from 25-45", "id 25 to 45", "ids 25-45"
-      - "from 25 to 45", "between 25 and 45"
-      - "id 42" (single ID)
-    """
-    text_l = text.lower()
-
-    # Range: "id(s) from 25-45", "id 25-45", "ids 25 to 45"
-    m = re.search(r"ids?\s+(?:from\s+)?(\d+)\s*[-–to]+\s*(\d+)", text_l)
-    if m:
-        return int(m.group(1)), int(m.group(2))
-
-    # Range: "from 25 to 45", "from 25-45"
-    m = re.search(r"from\s+(\d+)\s*[-–to]+\s*(\d+)", text_l)
-    if m:
-        return int(m.group(1)), int(m.group(2))
-
-    # Range: "between 25 and 45"
-    m = re.search(r"between\s+(\d+)\s+and\s+(\d+)", text_l)
-    if m:
-        return int(m.group(1)), int(m.group(2))
-
-    # Single ID: "id 42", "transaction 42"
-    m = re.search(r"(?:id|transaction)\s+#?(\d+)\b", text_l)
-    if m:
-        val = int(m.group(1))
-        return val, val
-
-    return None, None
-
-
-def _get_limit(text: str, default: int = 20) -> str:
-    """Return SQL LIMIT clause. If user says 'all', no limit."""
-    text_l = text.lower()
-    if re.search(r"\ball\b", text_l):
-        return ""
-
-    # "top N", "last N", "first N", "show N"
-    m = re.search(r"(?:top|last|first|show|limit|recent)\s+(\d+)", text_l)
-    if m:
-        return f" LIMIT {int(m.group(1))}"
-
-    return f" LIMIT {default}"
-
-
-def _find_amount_filter(text: str):
-    """Extract amount comparison from natural language.
+    if not sql_query:
+        return "error", "Sorry, I couldn't understand that request."
+        
+    data = execute_query(sql_query)
     
-    Returns a list of (sql_fragment, value) tuples, e.g.:
-      "less than 6000"    → [("amount < ?", 6000.0)]
-      "above 500"         → [("amount > ?", 500.0)]
-      "between 1k and 5k" → [("amount >= ?", 1000.0), ("amount <= ?", 5000.0)]
-      "exactly 500"       → [("amount = ?", 500.0)]
-    """
-    text_l = text.lower()
-    results = []
-
-    def _parse_num(s):
-        """Parse '6000', '6,000', '6k', '1.5k' into float."""
-        s = s.replace(",", "").strip()
-        if s.endswith("k"):
-            return float(s[:-1]) * 1000
-        return float(s)
-
-    # "between X and Y"
-    m = re.search(r"between\s+([\d.,]+k?)\s+and\s+([\d.,]+k?)", text_l)
-    if m:
-        results.append(("amount >= ?", _parse_num(m.group(1))))
-        results.append(("amount <= ?", _parse_num(m.group(2))))
-        return results
-
-    # "less than / under / below / lower than / cheaper than / lt"
-    m = re.search(r"(?:less\s+than|under|below|lower\s+than|cheaper\s+than|lt|<)\s+([\d.,]+k?)", text_l)
-    if m:
-        results.append(("amount < ?", _parse_num(m.group(1))))
-        return results
-
-    # "greater than / above / over / more than / higher than / exceeding / gt"
-    m = re.search(r"(?:greater\s+than|above|over|more\s+than|higher\s+than|exceeding|gt|>)\s+([\d.,]+k?)", text_l)
-    if m:
-        results.append(("amount > ?", _parse_num(m.group(1))))
-        return results
-
-    # "at least / minimum"
-    m = re.search(r"(?:at\s+least|minimum|min)\s+([\d.,]+k?)", text_l)
-    if m:
-        results.append(("amount >= ?", _parse_num(m.group(1))))
-        return results
-
-    # "at most / maximum"
-    m = re.search(r"(?:at\s+most|maximum|max|upto|up\s+to)\s+([\d.,]+k?)", text_l)
-    if m:
-        results.append(("amount <= ?", _parse_num(m.group(1))))
-        return results
-
-    # "exactly / equal to"
-    m = re.search(r"(?:exactly|equal\s+to|equals)\s+([\d.,]+k?)", text_l)
-    if m:
-        results.append(("amount = ?", _parse_num(m.group(1))))
-        return results
-
-    return results
-
-
-def _apply_amount_filter(conditions, params, text):
-    """Apply amount filters to conditions/params lists."""
-    for sql_frag, val in _find_amount_filter(text):
-        conditions.append(sql_frag)
-        params.append(val)
-
-
-# ── Query handlers ───────────────────────────────────────────────────────────
-
-def handle_total_spent(text: str):
-    """Total amount spent with optional filters."""
-    conn = get_connection()
-    conditions, params = ["txn_type = 'debit'", "status = 'success'"], []
-
-    start, end = _parse_date_range(text)
-    if start:
-        conditions.append("date BETWEEN ? AND ?")
-        params.extend([start, end])
-
-    cat = _find_category(text)
-    if cat:
-        conditions.append("category = ?")
-        params.append(cat)
-
-    merchant = _find_merchant(text)
-    if merchant:
-        conditions.append("merchant LIKE ?")
-        params.append(f"%{merchant}%")
-
-    mode = _find_payment_mode(text)
-    if mode:
-        conditions.append("payment_mode = ?")
-        params.append(mode)
-
-    _apply_amount_filter(conditions, params, text)
-
-    where = " AND ".join(conditions)
-    row = conn.execute(f"SELECT SUM(amount) as total, COUNT(*) as cnt FROM transactions WHERE {where}", params).fetchone()
-    conn.close()
-
-    total = row["total"] or 0
-    cnt = row["cnt"]
-    parts = []
-    if cat:
-        parts.append(f"on **{cat}**")
-    if merchant:
-        parts.append(f"at **{merchant}**")
-    if mode:
-        parts.append(f"via **{mode.replace('_', ' ').upper()}**")
-    if start:
-        parts.append(f"from {start} to {end[:10]}")
-    qualifier = " ".join(parts) if parts else "overall"
-
-    return f"💰 You spent **{_fmt_money(total)}** across **{cnt}** transactions {qualifier}."
-
-
-def handle_total_received(text: str):
-    conn = get_connection()
-    conditions, params = ["txn_type = 'credit'", "status = 'success'"], []
-
-    start, end = _parse_date_range(text)
-    if start:
-        conditions.append("date BETWEEN ? AND ?")
-        params.extend([start, end])
-
-    mode = _find_payment_mode(text)
-    if mode:
-        conditions.append("payment_mode = ?")
-        params.append(mode)
-
-    where = " AND ".join(conditions)
-    row = conn.execute(f"SELECT SUM(amount) as total, COUNT(*) as cnt FROM transactions WHERE {where}", params).fetchone()
-    conn.close()
-
-    total = row["total"] or 0
-    cnt = row["cnt"]
-    time_q = f"from {start} to {end[:10]}" if start else "overall"
-    return f"💵 You received **{_fmt_money(total)}** across **{cnt}** credit transactions {time_q}."
-
-
-def handle_list_transactions(text: str):
-    conn = get_connection()
-    conditions, params = [], []
-
-    # ID range filter
-    id_start, id_end = _find_id_range(text)
-    if id_start is not None:
-        conditions.append("id BETWEEN ? AND ?")
-        params.extend([id_start, id_end])
-
-    start, end = _parse_date_range(text)
-    if start:
-        conditions.append("date BETWEEN ? AND ?")
-        params.extend([start, end])
-
-    cat = _find_category(text)
-    if cat:
-        conditions.append("category = ?")
-        params.append(cat)
-
-    merchant = _find_merchant(text)
-    if merchant:
-        conditions.append("merchant LIKE ?")
-        params.append(f"%{merchant}%")
-
-    status = _find_status(text)
-    if status:
-        conditions.append("status = ?")
-        params.append(status)
-
-    txn_type = _find_txn_type(text)
-    if txn_type:
-        conditions.append("txn_type = ?")
-        params.append(txn_type)
-
-    mode = _find_payment_mode(text)
-    if mode:
-        conditions.append("payment_mode = ?")
-        params.append(mode)
-
-    _apply_amount_filter(conditions, params, text)
-
-    where = "WHERE " + " AND ".join(conditions) if conditions else ""
-    limit = _get_limit(text)
-    # If an ID range is specified, don't impose a limit
-    if id_start is not None:
-        limit = ""
-    rows = conn.execute(
-        f"SELECT * FROM transactions {where} ORDER BY id ASC{limit}", params
-    ).fetchall()
-    conn.close()
-    return _rows_to_dicts(rows)
-
-
-def handle_sms_search(text: str):
-    conn = get_connection()
-    conditions, params = [], []
-
-    start, end = _parse_date_range(text)
-    if start:
-        conditions.append("received_at BETWEEN ? AND ?")
-        params.extend([start, end])
-
-    # Filter by sender (bank name)
-    sender = _find_sms_sender(text)
-    if sender:
-        conditions.append("sender = ?")
-        params.append(sender)
-
-    # keyword search in body (quoted text)
-    keywords = re.findall(r'"([^"]+)"', text)
-    for kw in keywords:
-        conditions.append("body LIKE ?")
-        params.append(f"%{kw}%")
-
-    # Also search merchant in SMS body
-    merchant = _find_merchant(text)
-    if merchant:
-        conditions.append("body LIKE ?")
-        params.append(f"%{merchant}%")
-
-    where = "WHERE " + " AND ".join(conditions) if conditions else ""
-    limit = _get_limit(text)
-    rows = conn.execute(
-        f"SELECT * FROM sms_messages {where} ORDER BY received_at DESC{limit}", params
-    ).fetchall()
-    conn.close()
-    return _rows_to_dicts(rows)
-
-
-def handle_category_breakdown(text: str):
-    conn = get_connection()
-    conditions, params = ["txn_type = 'debit'", "status = 'success'"], []
-
-    start, end = _parse_date_range(text)
-    if start:
-        conditions.append("date BETWEEN ? AND ?")
-        params.extend([start, end])
-
-    where = " AND ".join(conditions)
-    rows = conn.execute(
-        f"""SELECT category, SUM(amount) as total, COUNT(*) as cnt
-            FROM transactions WHERE {where}
-            GROUP BY category ORDER BY total DESC""",
-        params,
-    ).fetchall()
-    conn.close()
-    return _rows_to_dicts(rows)
-
-
-def handle_top_merchants(text: str):
-    conn = get_connection()
-    conditions, params = ["txn_type = 'debit'", "status = 'success'"], []
-
-    start, end = _parse_date_range(text)
-    if start:
-        conditions.append("date BETWEEN ? AND ?")
-        params.extend([start, end])
-
-    where = " AND ".join(conditions)
-    rows = conn.execute(
-        f"""SELECT merchant, SUM(amount) as total, COUNT(*) as cnt
-            FROM transactions WHERE {where}
-            GROUP BY merchant ORDER BY total DESC LIMIT 10""",
-        params,
-    ).fetchall()
-    conn.close()
-    return _rows_to_dicts(rows)
-
-
-def handle_payment_mode_breakdown(text: str):
-    conn = get_connection()
-    conditions, params = ["status = 'success'"], []
-
-    start, end = _parse_date_range(text)
-    if start:
-        conditions.append("date BETWEEN ? AND ?")
-        params.extend([start, end])
-
-    txn_type = _find_txn_type(text)
-    if txn_type:
-        conditions.append("txn_type = ?")
-        params.append(txn_type)
-
-    where = " AND ".join(conditions)
-    rows = conn.execute(
-        f"""SELECT payment_mode, SUM(amount) as total, COUNT(*) as cnt
-            FROM transactions WHERE {where}
-            GROUP BY payment_mode ORDER BY total DESC""",
-        params,
-    ).fetchall()
-    conn.close()
-    return _rows_to_dicts(rows)
-
-
-def handle_failed_transactions(text: str):
-    conn = get_connection()
-    conditions, params = ["status = 'failed'"], []
-
-    start, end = _parse_date_range(text)
-    if start:
-        conditions.append("date BETWEEN ? AND ?")
-        params.extend([start, end])
-
-    merchant = _find_merchant(text)
-    if merchant:
-        conditions.append("merchant LIKE ?")
-        params.append(f"%{merchant}%")
-
-    cat = _find_category(text)
-    if cat:
-        conditions.append("category = ?")
-        params.append(cat)
-
-    mode = _find_payment_mode(text)
-    if mode:
-        conditions.append("payment_mode = ?")
-        params.append(mode)
-
-    _apply_amount_filter(conditions, params, text)
-
-    limit = _get_limit(text)
-    rows = conn.execute(
-        f"SELECT * FROM transactions WHERE {' AND '.join(conditions)} ORDER BY date DESC{limit}",
-        params,
-    ).fetchall()
-    conn.close()
-    return _rows_to_dicts(rows)
-
-
-def handle_summary(text: str):
-    conn = get_connection()
-    conditions_base, params = [], []
-
-    start, end = _parse_date_range(text)
-    if start:
-        conditions_base.append("date BETWEEN ? AND ?")
-        params.extend([start, end])
-
-    where = "WHERE " + " AND ".join(conditions_base) if conditions_base else ""
-
-    stats = conn.execute(
-        f"""SELECT
-                COUNT(*) as total_txns,
-                SUM(CASE WHEN txn_type='debit' AND status='success' THEN amount ELSE 0 END) as total_debits,
-                SUM(CASE WHEN txn_type='credit' AND status='success' THEN amount ELSE 0 END) as total_credits,
-                SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) as failed_count,
-                SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) as pending_count
-            FROM transactions {where}""",
-        params,
-    ).fetchone()
-    conn.close()
-
-    time_q = f"from {start} to {end[:10]}" if start else "across all time"
-    debits = stats["total_debits"] or 0
-    credits = stats["total_credits"] or 0
-    return (
-        f"📊 **Summary** ({time_q}):\n\n"
-        f"- **Total transactions:** {stats['total_txns']}\n"
-        f"- **Total debits:** {_fmt_money(debits)}\n"
-        f"- **Total credits:** {_fmt_money(credits)}\n"
-        f"- **Net flow:** {_fmt_money(credits - debits)}\n"
-        f"- **Failed:** {stats['failed_count']}  |  **Pending:** {stats['pending_count']}"
-    )
-
-
-# ── Intent classification ────────────────────────────────────────────────────
-
-def classify_intent(text: str) -> str:
-    """
-    Classify user intent with priority-based pattern matching.
-    
-    Key design: when the user says "show credit transactions" or 
-    "list debit transactions", the intent is to LIST rows, not to
-    get a total summary.  We check for "list/show" BEFORE "credit/debit".
-    Similarly, "SMS from HDFC" should route to SMS search.
-    """
-    text_l = text.lower()
-
-    # ── Highest priority: explicit summary / overview ────────────────────
-    if re.search(r"\b(summary|overview|report|dashboard)\b", text_l):
-        return "summary"
-
-    # ── Category breakdown ───────────────────────────────────────────────
-    if re.search(r"\b(category|breakdown|split|pie)\b", text_l):
-        return "category_breakdown"
-
-    # ── Top merchants ────────────────────────────────────────────────────
-    if re.search(r"(top\s+merchant|where.*spend.*most|highest.*merchant)", text_l):
-        return "top_merchants"
-
-    # ── Payment mode breakdown ───────────────────────────────────────────
-    if re.search(r"(payment\s+mode|payment\s+method|which\s+(mode|method|way)|upi\s+vs|card\s+vs|how\s+did\s+i\s+pay|paid\s+(?:by|using|via)\s+what|mode.*(?:most|used|popular|frequent))", text_l):
-        return "payment_mode_breakdown"
-
-    # ── Failed transactions ──────────────────────────────────────────────
-    if re.search(r"\b(fail|failed|failure|declined|reject|rejected)\b", text_l):
-        return "failed_transactions"
-
-    # ── SMS / messages (BEFORE show/list so "show messages" → sms) ───────
-    if re.search(r"\b(sms|messages?|texts?|alerts?|notifications?)\b", text_l):
-        return "sms_search"
-
-    # ── "How much" questions → always a total ────────────────────────────
-    if re.search(r"how\s+much", text_l):
-        if any(w in text_l for w in ["receive", "received", "credit", "credited", "income", "earn"]):
-            return "total_received"
-        return "total_spent"
-
-    # ── "Total" questions → aggregate summary ────────────────────────────
-    if re.search(r"\b(total)\b", text_l):
-        if _find_txn_type(text) == "credit":
-            return "total_received"
-        return "total_spent"
-
-    # ── If "show/list/all/display" is present → list transactions ────────
-    #    This must come BEFORE the credit/debit check so that
-    #    "show credit transactions" → list, not total_received.
-    if re.search(r"\b(show|list|display|all|recent|latest|history|give|get|find|view)\b", text_l):
-        return "list_transactions"
-
-    # ── Pure "spent/spend/expense" without "show" → total spent ──────────
-    if re.search(r"\b(spent|spend|expenses?|paid|payment)\b", text_l):
-        return "total_spent"
-
-    # ── Pure "credit/received" without "show" → total received ───────────
-    if re.search(r"\b(receiv\w*|credited?|income|earn\w*)\b", text_l):
-        return "total_received"
-
-    # ── "transaction(s)" alone → list ────────────────────────────────────
-    if re.search(r"\btransaction", text_l):
-        return "list_transactions"
-
-    # ── Fallback: if we detect a payment mode, merchant, etc. → list ─────
-    if _find_payment_mode(text) or _find_merchant(text) or _find_category(text):
-        return "list_transactions"
-
-    return "list_transactions"  # ultimate default
-
-
-HANDLERS = {
-    "summary": handle_summary,
-    "category_breakdown": handle_category_breakdown,
-    "top_merchants": handle_top_merchants,
-    "payment_mode_breakdown": handle_payment_mode_breakdown,
-    "failed_transactions": handle_failed_transactions,
-    "sms_search": handle_sms_search,
-    "total_received": handle_total_received,
-    "total_spent": handle_total_spent,
-    "list_transactions": handle_list_transactions,
-}
-
-
-def process_query(text: str):
-    """
-    Main entry point.  Returns (intent, result).
-    result is either a string message or a list of dicts (table data).
-    """
-    intent = classify_intent(text)
-    handler = HANDLERS[intent]
-    result = handler(text)
-    return intent, result
+    # Check for query execution errors
+    if len(data) > 0 and "error" in data[0]:
+        return "error", f"❌ {data[0]['error']}"
+
+    if response_type == "chart":
+        return "chart", data
+    elif response_type == "table":
+        return "list_transactions", data
+    else:
+        summary = get_summary_response(text, data, history)
+        return "summary", summary
